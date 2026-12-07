@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Annotated, Any, NotRequired, TypedDict
 
 from langchain.agents.middleware.summarization import (
@@ -16,15 +17,26 @@ from langchain.agents.middleware.summarization import (
 from langchain.agents.middleware.types import (
     AgentMiddleware,
     AgentState,
+    ExtendedModelResponse,
+    ModelRequest,
+    ModelResponse,
     PrivateStateAttr,
 )
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    HumanMessage,
+    SystemMessage,
+    add_notification_metadata,
+)
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.tools import BaseTool
+from langchain_protocol import Command
 
 if TYPE_CHECKING:
     from langchain.agents.middleware.summarization import Summarizer
+
 
 SUMMARIZATION_EVENT_KEY = "_summarization_event"
 
@@ -178,6 +190,116 @@ class _DeepAgentsSummarizationMiddleware(AgentMiddleware):
         )
         self._counter_accepts_tools = _token_counter_accepts_tools(self.token_counter)
 
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse | ExtendedModelResponse:
+        effective_messages = self._get_effective_messages(request)
+        effective_request = request.override(messages=effective_messages)
+
+        total_tokens = self._count_tokens(
+            effective_messages,
+            request.system_message,
+            request.tools,
+        )
+        if not self._should_summarize(effective_messages, total_tokens):
+            return handler(effective_request)
+
+        effective_cutoff = self._determine_cutoff_index(effective_messages)
+        if effective_cutoff <= 0:
+            return handler(effective_request)
+
+        older_messages, kept_messages = self._partition_messages(
+            effective_messages,
+            effective_cutoff,
+        )
+        summary = self._create_summary(older_messages)
+        summary_message = self._build_new_messages_with_path(
+            summary,
+            file_path=None,
+        )[0]
+
+        state_messages = request.state["messages"]
+        previous_event = request.state.get(SUMMARIZATION_EVENT_KEY)
+        state_cutoff = self._compute_state_cutoff(
+            previous_event,
+            effective_cutoff,
+            state_messages,
+        )
+        event: SummarizationEvent = {
+            "cutoff_index": state_cutoff,
+            "cutoff_message_id": _cutoff_message_id(state_messages, state_cutoff),
+            "summary_message": summary_message,
+            "file_path": None,
+            "created_at_index": len(request.messages),
+        }
+
+        summarized_messages = [
+            summary_message,
+            *map(_drop_bound_reasoning, kept_messages),
+        ]
+        response = handler(request.override(messages=summarized_messages))
+        return ExtendedModelResponse(
+            model_response=response,
+            command=Command(update={SUMMARIZATION_EVENT_KEY: event}),
+        )
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse | ExtendedModelResponse:
+        effective_messages = self._get_effective_messages(request)
+        effective_request = request.override(messages=effective_messages)
+
+        total_tokens = self._count_tokens(
+            effective_messages,
+            request.system_message,
+            request.tools,
+        )
+        if not self._should_summarize(effective_messages, total_tokens):
+            return await handler(effective_request)
+
+        effective_cutoff = self._determine_cutoff_index(effective_messages)
+        if effective_cutoff <= 0:
+            return await handler(effective_request)
+
+        older_messages, kept_messages = self._partition_messages(
+            effective_messages,
+            effective_cutoff,
+        )
+        summary = await self._acreate_summary(older_messages)
+        summary_message = self._build_new_messages_with_path(
+            summary,
+            file_path=None,
+        )[0]
+
+        state_messages = request.state["messages"]
+        previous_event = request.state.get(SUMMARIZATION_EVENT_KEY)
+        state_cutoff = self._compute_state_cutoff(
+            previous_event,
+            effective_cutoff,
+            state_messages,
+        )
+        event: SummarizationEvent = {
+            "cutoff_index": state_cutoff,
+            "cutoff_message_id": _cutoff_message_id(state_messages, state_cutoff),
+            "summary_message": summary_message,
+            "file_path": None,
+            "created_at_index": len(request.messages),
+        }
+
+        summarized_messages = [
+            summary_message,
+            *map(_drop_bound_reasoning, kept_messages),
+        ]
+        response = await handler(request.override(messages=summarized_messages))
+        return ExtendedModelResponse(
+            model_response=response,
+            command=Command(update={SUMMARIZATION_EVENT_KEY: event}),
+        )
+
     @property
     def token_counter(self) -> TokenCounter:
         return self._lc_helper.token_counter
@@ -278,6 +400,32 @@ class _DeepAgentsSummarizationMiddleware(AgentMiddleware):
         messages_to_summarize: list[AnyMessage],
     ) -> str:
         return await self._lc_helper._acreate_summary(messages_to_summarize)
+
+    def _build_new_messages_with_path(
+        self,
+        summary: str,
+        file_path: str | None,
+    ) -> list[AnyMessage]:
+        if file_path is not None:
+            content = f"""\
+        You are in the middle of a conversation that has been summarized.
+
+        The full conversation history has been saved to {file_path} should you need to refer back to it for details.
+
+        A condensed summary follows:
+
+        <summary>
+        {summary}
+        </summary>"""
+        else:
+            content = f"Here is a summary of the conversation to date:\n\n{summary}"
+
+        return [
+            add_notification_metadata(
+                HumanMessage(content=content),
+                source="summarization",
+            )
+        ]
 
     @staticmethod
     def _compute_state_cutoff(
