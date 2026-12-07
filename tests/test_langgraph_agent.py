@@ -1,8 +1,11 @@
-"""W5 regression: LangGraph executes a tool call and returns the result to the model.
+"""LangGraph integration tests for tool calls and model middleware.
 
 Runs entirely with fake model/tool; no DeepSeek API key or workspace files needed.
 """
 
+import asyncio
+
+import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
@@ -107,7 +110,6 @@ def test_missing_file_error_becomes_tool_message_and_continues():
 
 
 def test_unhandled_tool_error_propagates():
-    import pytest
     from langchain.agents.middleware import ToolErrorMiddleware
 
     @tool
@@ -239,3 +241,75 @@ def test_langchain_logging_middleware_uses_ai_message_usage(capsys):
     logs = capsys.readouterr().out
     assert "[Context] 当前消息数量：" in logs
     assert "[Tokens] 输入：12, 输出：3" in logs
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["invoke", "ainvoke"])
+def test_summarization_reuses_event_after_tool_call(use_async):
+    from langchain.agents.middleware import AgentMiddleware
+
+    from mini_repo_agent.middleware.summarization import (
+        _DeepAgentsSummarizationMiddleware,
+    )
+
+    model_inputs = []
+
+    class CaptureMessages(AgentMiddleware):
+        def wrap_model_call(self, request, handler):
+            model_inputs.append(list(request.messages))
+            return handler(request)
+
+        async def awrap_model_call(self, request, handler):
+            model_inputs.append(list(request.messages))
+            return await handler(request)
+
+    @tool
+    def read_fixture() -> str:
+        """Read the fixture."""
+        return "文件内容"
+
+    history = [
+        HumanMessage(content="旧问题一"),
+        AIMessage(content="旧回答一"),
+        HumanMessage(content="旧问题二"),
+        AIMessage(content="旧回答二"),
+        HumanMessage(content="之前的文件问题"),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "read_fixture", "args": {}, "id": "old-call"}],
+        ),
+        ToolMessage(content="旧文件内容", tool_call_id="old-call"),
+        HumanMessage(content="再读一次"),
+    ]
+    summary_model = MockToolCallingModel(
+        responses=[AIMessage(content="固定摘要")],
+    )
+    agent = create_deep_agent(
+        model=_tool_call_model("read_fixture", {}, "new-call"),
+        tools=[read_fixture],
+        middleware=[
+            _DeepAgentsSummarizationMiddleware(
+                model=summary_model,
+                trigger=("messages", 8),
+                keep=("messages", 2),
+            ),
+            CaptureMessages(),
+        ],
+    )
+
+    request = {"messages": history}
+    result = asyncio.run(agent.ainvoke(request)) if use_async else agent.invoke(request)
+
+    first_call, second_call = model_inputs
+    assert isinstance(first_call[0], HumanMessage)
+    assert "固定摘要" in first_call[0].content
+    # The nominal cutoff lands on the tool result. Keep its AI call as well.
+    assert first_call[1:] == history[5:]
+    assert first_call[1].tool_calls[0]["id"] == first_call[2].tool_call_id == "old-call"
+
+    assert len(second_call) == 6
+    assert second_call[:4] == first_call
+    assert second_call[4].tool_calls[0]["id"] == second_call[5].tool_call_id == "new-call"
+    assert second_call[5].content == "文件内容"
+
+    assert result["messages"][: len(history)] == history
+    assert result["messages"][-1].content == "任务完成"

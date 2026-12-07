@@ -32,7 +32,7 @@ from langchain_core.messages import (
 )
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.tools import BaseTool
-from langchain_protocol import Command
+from langgraph.types import Command
 
 if TYPE_CHECKING:
     from langchain.agents.middleware.summarization import Summarizer
