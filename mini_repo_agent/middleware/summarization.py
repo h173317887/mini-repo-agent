@@ -467,3 +467,33 @@ class _DeepAgentsSummarizationMiddleware(AgentMiddleware):
             return self.token_counter(counted_messages, tools=tools)
         except TypeError:
             return self.token_counter(counted_messages)
+
+
+class SummarizationDefaults(TypedDict):
+    trigger: ContextSize
+    keep: ContextSize
+
+
+def compute_summarization_defaults(model: BaseChatModel) -> SummarizationDefaults:
+    profile = model.profile
+    if isinstance(profile, dict) and isinstance(profile.get("max_input_tokens"), int):
+        return {
+            "trigger": ("fraction", 0.85),
+            "keep": ("fraction", 0.10),
+        }
+
+    return {
+        "trigger": ("tokens", 170_000),
+        "keep": ("messages", 6),
+    }
+
+
+def create_summarization_middleware(
+    model: BaseChatModel,
+) -> _DeepAgentsSummarizationMiddleware:
+    defaults = compute_summarization_defaults(model)
+    return _DeepAgentsSummarizationMiddleware(
+        model=model,
+        trigger=defaults["trigger"],
+        keep=defaults["keep"],
+    )

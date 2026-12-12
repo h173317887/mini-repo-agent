@@ -10,9 +10,6 @@ from mini_repo_agent.backends.filesystem import FilesystemBackend
 from mini_repo_agent.graph import create_deep_agent
 from mini_repo_agent.middleware.filesystem import FilesystemMiddleware
 from mini_repo_agent.middleware.logging import LangChainLoggingMiddleware
-from mini_repo_agent.middleware.summarization import (
-    _DeepAgentsSummarizationMiddleware,
-)
 
 
 def on_tool_error(exc, request):
@@ -44,7 +41,6 @@ def main():
             LangChainLoggingMiddleware(),
             ToolErrorMiddleware(on_error=on_tool_error),
             FilesystemMiddleware(backend),
-            _DeepAgentsSummarizationMiddleware(model=model),
         ],
     )
 

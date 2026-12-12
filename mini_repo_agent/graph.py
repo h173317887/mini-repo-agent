@@ -11,6 +11,10 @@ from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 
 from ._models import resolve_model
+from .middleware.summarization import (
+    _DeepAgentsSummarizationMiddleware,
+    create_summarization_middleware,
+)
 
 
 def create_deep_agent(
@@ -21,6 +25,12 @@ def create_deep_agent(
     middleware: Sequence[AgentMiddleware] = (),
 ) -> CompiledStateGraph:
     model = resolve_model(model)
+    has_custom_summarization = any(
+        isinstance(item, _DeepAgentsSummarizationMiddleware) for item in middleware
+    )
+    if not has_custom_summarization:
+        middleware = [create_summarization_middleware(model), *middleware]
+
     return create_agent(
         model,
         tools=tools,
